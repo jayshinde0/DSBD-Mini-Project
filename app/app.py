@@ -1,6 +1,6 @@
 """
 app.py — Flask app to compare legal clauses across two PDF documents
-using local Ollama llama3.1 or a trained Logistic Regression model
+using local Ollama (Mistral or llama3.1) or trained ML models (XGBoost, etc.)
 """
 
 import json
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.abspath(_LM_DIR))
 app = Flask(__name__)
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL = "llama3.1"
+MODEL = "mistral"  # Changed to Mistral
 MAX_TEXT_CHARS = 6000
 
 
@@ -51,11 +51,14 @@ def extract_text(path: str) -> str:
     return text
 
 
-def ollama(prompt: str) -> str:
+def ollama(prompt: str, model: str = None) -> str:
+    """Call Ollama API with specified model."""
+    if model is None:
+        model = MODEL
     try:
         resp = requests.post(
             OLLAMA_URL,
-            json={"model": MODEL, "prompt": prompt, "stream": False},
+            json={"model": model, "prompt": prompt, "stream": False},
             timeout=180,
         )
         resp.raise_for_status()
@@ -66,7 +69,7 @@ def ollama(prompt: str) -> str:
         raise RuntimeError("Ollama request timed out.")
 
 
-def extract_clauses(text: str, doc_label: str) -> list[str]:
+def extract_clauses(text: str, doc_label: str, model: str = None) -> list[str]:
     truncated = text[:MAX_TEXT_CHARS]
     prompt = f"""You are a legal document analyst.
 Extract all distinct legal clauses from the document below.
@@ -80,19 +83,102 @@ Document ({doc_label}):
 
 JSON array of clauses:"""
 
-    raw = ollama(prompt)
+    raw = ollama(prompt, model)
     try:
         start = raw.index("[")
         end = raw.rindex("]") + 1
         clauses = json.loads(raw[start:end])
-        return [c.strip() for c in clauses if isinstance(c, str) and len(c.strip()) > 20]
+        return [c.strip() for c in clauses if isinstance(c, str) and len(c.strip()) >= 10]
     except (ValueError, json.JSONDecodeError):
         lines = re.split(r"\n+", raw)
-        return [re.sub(r"^\s*[\d\-\*\.\)]+\s*", "", l).strip() for l in lines if len(l.strip()) > 20]
+        return [re.sub(r"^\s*[\d\-\*\.\)]+\s*", "", l).strip() for l in lines if len(l.strip()) >= 10]
 
 
-def match_clauses(clauses_a: list[str], clauses_b: list[str]) -> list[dict]:
-    """Ollama mode: find matching pairs AND classify in one LLM call."""
+def match_and_classify_with_ollama(clauses_a: list[str], clauses_b: list[str], similarity_threshold: float = 0.5, model: str = None) -> list[dict]:
+    """
+    Optimized Ollama mode:
+    1. Use embeddings to find best matches (fast)
+    2. Only classify matched pairs with Ollama (much faster than processing all clauses)
+    """
+    from sentence_transformers import SentenceTransformer
+    import numpy as np
+
+    # Step 1: Find matches using embeddings (same as ML mode)
+    embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+    emb_a = embedding_model.encode(clauses_a, normalize_embeddings=True)
+    emb_b = embedding_model.encode(clauses_b, normalize_embeddings=True)
+
+    sim_matrix = emb_a @ emb_b.T
+    best_b_indices = sim_matrix.argmax(axis=1)
+    best_similarities = sim_matrix.max(axis=1)
+
+    # Filter by similarity threshold
+    pairs = []
+    similarities = []
+    for i in range(len(clauses_a)):
+        if best_similarities[i] >= similarity_threshold:
+            pairs.append((clauses_a[i], clauses_b[best_b_indices[i]]))
+            similarities.append(best_similarities[i])
+
+    if not pairs:
+        return []
+
+    # Step 2: Classify each pair with Ollama (one at a time for better control)
+    matches = []
+    for idx, (clause_a, clause_b) in enumerate(pairs):
+        prompt = f"""You are a legal NLI expert. Classify the relationship between these two clauses:
+
+Clause A: {clause_a}
+Clause B: {clause_b}
+
+Classify as ONE of: entailment, contradiction, neutral
+
+Rules:
+- entailment: B logically follows from A or is consistent with A
+- contradiction: B directly contradicts or conflicts with A  
+- neutral: related topic but neither entails nor contradicts
+
+Respond with ONLY a JSON object (no extra text):
+{{"label": "entailment|contradiction|neutral", "reason": "one sentence explanation"}}"""
+
+        try:
+            raw = ollama(prompt, model)
+            # Extract JSON
+            start = raw.find("{")
+            end = raw.rfind("}") + 1
+            if start >= 0 and end > start:
+                result = json.loads(raw[start:end])
+                label = result.get("label", "neutral").lower().strip()
+                if label not in ("entailment", "contradiction", "neutral"):
+                    label = "neutral"
+                
+                matches.append({
+                    "topic": label.capitalize(),
+                    "clause_a": clause_a,
+                    "clause_b": clause_b,
+                    "label": label,
+                    "reason": result.get("reason", f"Classified by {model or 'Ollama'}"),
+                    "similarity": float(similarities[idx]),
+                })
+        except Exception as e:
+            # Fallback to neutral if Ollama fails
+            matches.append({
+                "topic": "Neutral",
+                "clause_a": clause_a,
+                "clause_b": clause_b,
+                "label": "neutral",
+                "reason": f"Classification failed: {str(e)}",
+                "similarity": float(similarities[idx]),
+            })
+
+    # Sort by label
+    order = {"contradiction": 0, "entailment": 1, "neutral": 2}
+    matches.sort(key=lambda m: order.get(m["label"], 3))
+    return matches
+
+
+def match_clauses(clauses_a: list[str], clauses_b: list[str], model: str = None) -> list[dict]:
+    """Legacy Ollama mode: find matching pairs AND classify in one LLM call (SLOW)."""
     list_a = "\n".join(f"{i+1}. {c}" for i, c in enumerate(clauses_a))
     list_b = "\n".join(f"{i+1}. {c}" for i, c in enumerate(clauses_b))
 
@@ -124,7 +210,7 @@ Document B clauses:
 
 JSON array of matched pairs:"""
 
-    raw = ollama(prompt)
+    raw = ollama(prompt, model)
     try:
         start = raw.index("[")
         end = raw.rindex("]") + 1
@@ -141,13 +227,14 @@ JSON array of matched pairs:"""
         return []
 
 
-def match_and_classify_with_lr(clauses_a: list[str], clauses_b: list[str]) -> list[dict]:
+def match_and_classify_with_lr(clauses_a: list[str], clauses_b: list[str], similarity_threshold: float = 0.5, model_type: str = "xgboost") -> list[dict]:
     """
-    LR mode — no Ollama at all.
+    ML mode — no Ollama at all.
     1. Use sentence embeddings to find the best-matching clause from B for each clause in A
        (cosine similarity, top-1 match per clause).
-    2. Run predict_batch only on those matched pairs.
-    3. Sort by label: contradiction → entailment → neutral.
+    2. Filter matches by similarity threshold (default: 0.5).
+    3. Run predict_batch only on those matched pairs.
+    4. Sort by label: contradiction → entailment → neutral.
     """
     from predict import predict_batch
     from sentence_transformers import SentenceTransformer
@@ -162,22 +249,36 @@ def match_and_classify_with_lr(clauses_a: list[str], clauses_b: list[str]) -> li
 
     # For each clause in A, pick the single most similar clause in B
     best_b_indices = sim_matrix.argmax(axis=1)
+    best_similarities = sim_matrix.max(axis=1)
 
-    pairs = [(clauses_a[i], clauses_b[best_b_indices[i]]) for i in range(len(clauses_a))]
-    results = predict_batch(pairs)
+    # Filter by similarity threshold
+    pairs = []
+    similarities = []
+    for i in range(len(clauses_a)):
+        if best_similarities[i] >= similarity_threshold:
+            pairs.append((clauses_a[i], clauses_b[best_b_indices[i]]))
+            similarities.append(best_similarities[i])
+
+    if not pairs:
+        return []
+
+    results = predict_batch(pairs, model_type)
 
     matches = []
-    for r in results:
+    for idx, r in enumerate(results):
         label = r["label"]
         proba = r.get("probabilities", {})
         confidence = proba.get(label, 0)
+        similarity = similarities[idx]
         matches.append({
             "topic": label.capitalize(),
             "clause_a": r["sentence1"],
             "clause_b": r["sentence2"],
             "label": label,
-            "reason": f"Logistic Regression confidence: {confidence:.0%}",
+            "reason": f"Similarity: {similarity:.1%} | Classification confidence: {confidence:.1%}",
             "probabilities": proba,
+            "similarity": float(similarity),
+            "model_type": model_type,
         })
 
     order = {"contradiction": 0, "entailment": 1, "neutral": 2}
@@ -188,15 +289,16 @@ def match_and_classify_with_lr(clauses_a: list[str], clauses_b: list[str]) -> li
 def clauses_from_text_file(file) -> list[str]:
     """Read a .txt file where each non-empty line is one clause."""
     content = file.read().decode("utf-8", errors="ignore")
-    clauses = [l.strip() for l in content.splitlines() if len(l.strip()) > 20]
+    clauses = [l.strip() for l in content.splitlines() if len(l.strip()) >= 10]
     return clauses
 
 
-def build_response(file_a, file_b, clauses_a, clauses_b, classifier: str = "ollama"):
+def build_response(file_a, file_b, clauses_a, clauses_b, classifier: str = "ollama", similarity_threshold: float = 0.5, model_type: str = "xgboost", ollama_model: str = None):
     if classifier == "lr":
-        matches = match_and_classify_with_lr(clauses_a, clauses_b)
+        matches = match_and_classify_with_lr(clauses_a, clauses_b, similarity_threshold, model_type)
     else:
-        matches = match_clauses(clauses_a, clauses_b)
+        # Use optimized Ollama mode (embeddings + Ollama classification)
+        matches = match_and_classify_with_ollama(clauses_a, clauses_b, similarity_threshold, ollama_model)
 
     label_counts = {"entailment": 0, "contradiction": 0, "neutral": 0}
     for m in matches:
@@ -209,6 +311,8 @@ def build_response(file_a, file_b, clauses_a, clauses_b, classifier: str = "olla
         "matches": matches,
         "label_counts": label_counts,
         "classifier": classifier,
+        "similarity_threshold": similarity_threshold,
+        "model_type": model_type if classifier == "lr" else ollama_model,
     })
 
 
@@ -255,7 +359,11 @@ def compare():
         if not clauses_b:
             return jsonify({"error": "No clauses found in Document B."}), 422
 
-        return build_response(file_a, file_b, clauses_a, clauses_b, request.form.get("classifier", "ollama"))
+        similarity_threshold = float(request.form.get("similarity_threshold", 0.5))
+        model_type = request.form.get("model_type", "xgboost")
+        classifier = request.form.get("classifier", "lr")
+        ollama_model = request.form.get("ollama_model", None)
+        return build_response(file_a, file_b, clauses_a, clauses_b, classifier, similarity_threshold, model_type, ollama_model)
 
     except RuntimeError as e:
         return jsonify({"error": str(e)}), 503
@@ -291,7 +399,11 @@ def compare_text():
         if not clauses_b:
             return jsonify({"error": "No clauses found in Document B. Make sure each line is a clause."}), 422
 
-        return build_response(file_a, file_b, clauses_a, clauses_b, request.form.get("classifier", "ollama"))
+        similarity_threshold = float(request.form.get("similarity_threshold", 0.5))
+        model_type = request.form.get("model_type", "xgboost")
+        classifier = request.form.get("classifier", "lr")
+        ollama_model = request.form.get("ollama_model", None)
+        return build_response(file_a, file_b, clauses_a, clauses_b, classifier, similarity_threshold, model_type, ollama_model)
 
     except RuntimeError as e:
         return jsonify({"error": str(e)}), 503

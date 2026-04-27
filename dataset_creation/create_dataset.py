@@ -109,7 +109,7 @@ JSON array of clauses:"""
         start = raw.index("[")
         end = raw.rindex("]") + 1
         clauses = json.loads(raw[start:end])
-        return [c.strip() for c in clauses if isinstance(c, str) and len(c.strip()) > 20]
+        return [c.strip() for c in clauses if isinstance(c, str) and len(c.strip()) >= 10]
     except (ValueError, json.JSONDecodeError):
         # Fallback: split by newlines / numbered list items
         print("[WARN] Could not parse JSON from clause extraction. Falling back to line split.")

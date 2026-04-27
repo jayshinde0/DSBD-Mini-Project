@@ -71,6 +71,8 @@
       cursor: pointer;
       transition: border-color 0.15s;
       display: block;
+      position: relative;
+      z-index: 10;
     }
     .upload-card:hover { border-color: var(--text-muted); }
     .upload-icon {
@@ -192,6 +194,25 @@
     .spinner { animation: spin 0.75s linear infinite; color: var(--spinner); }
     @keyframes spin { to { transform: rotate(360deg); } }
 
+    /* ── Slider ───────────────────────────────────────────────── */
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--btn-bg);
+      cursor: pointer;
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--btn-bg);
+      cursor: pointer;
+      border: none;
+    }
+
     /* ── Responsive ───────────────────────────────────────────── */
     @media (max-width: 600px) {
       .clauses-grid { grid-template-columns: 1fr; }
@@ -254,20 +275,48 @@
 
     </div>
 
-    <p style="font-size:0.72rem; text-align:center; margin-bottom:1.75rem;" class="text-faint">One clause per line in each file</p>
+    <p style="font-size:0.72rem; text-align:center; margin-bottom:1rem;" class="text-faint">One clause per line (minimum 10 characters)</p>
+
+    <!-- Similarity Threshold Slider -->
+    <div style="max-width:400px; margin:0 auto 1rem;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
+        <label for="thresholdSlider" style="font-size:0.75rem; font-weight:600;" class="text-muted">Similarity Threshold</label>
+        <span id="thresholdValue" style="font-size:0.75rem; font-weight:700; font-family:monospace;" class="text-main">0.50</span>
+      </div>
+      <input type="range" id="thresholdSlider" min="0" max="100" value="50" 
+             style="width:100%; height:6px; border-radius:3px; background:var(--border); outline:none; -webkit-appearance:none; appearance:none;"
+             oninput="updateThreshold(this.value)" />
+      <p style="font-size:0.65rem; margin-top:0.4rem; text-align:center;" class="text-faint">Only match clauses with similarity above this threshold</p>
+    </div>
+
+    <!-- Model Selector -->
+    <div style="max-width:400px; margin:0 auto 1.5rem;">
+      <label for="modelSelect" style="font-size:0.75rem; font-weight:600; display:block; margin-bottom:0.5rem;" class="text-muted">Classification Model</label>
+      <select id="modelSelect" class="surface border-theme" style="width:100%; padding:0.5rem 0.75rem; border-radius:8px; font-size:0.8rem; font-family:inherit; color:var(--text); cursor:pointer; position:relative; z-index:1;">
+        <optgroup label="Machine Learning Models">
+          <option value="xgboost" selected>XGBoost (73.81% accuracy) </option>
+          <option value="logistic_regression">Logistic Regression (65% accuracy)</option>
+          <option value="random_forest">Random Forest (not trained)</option>
+        </optgroup>
+        <optgroup label="LLM Models (Ollama)">
+          <option value="mistral">Mistral 7B (via Ollama)</option>
+          <option value="llama3.1">Llama 3.1 (via Ollama)</option>
+        </optgroup>
+      </select>
+      <p style="font-size:0.65rem; margin-top:0.4rem; text-align:center;" class="text-faint">Choose the machine learning model for classification</p>
+    </div>
 
     <!-- Compare button -->
     <div style="display:flex; justify-content:center; margin-bottom:2rem;">
       <button id="compareBtn" class="btn-primary" onclick="compare()">Compare</button>
     </div>
 
-    <!-- Spinner -->
     <div id="spinner" style="display:none; flex-direction:column; align-items:center; gap:0.75rem; margin-bottom:2rem;">
       <svg class="spinner" width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
         <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" stroke-opacity="0.25"/>
         <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
       </svg>
-      <p style="font-size:0.8rem;" class="text-faint">Classifying clauses with Logistic Regression</p>
+      <p id="spinnerText" style="font-size:0.8rem;" class="text-faint">Classifying clauses...</p>
     </div>
 
     <!-- Error -->
@@ -347,6 +396,11 @@
         .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     }
 
+    function updateThreshold(value) {
+      const threshold = (value / 100).toFixed(2);
+      document.getElementById('thresholdValue').textContent = threshold;
+    }
+
     function showError(msg) {
       const box = document.getElementById('errorBox');
       box.textContent = msg;
@@ -382,12 +436,32 @@
 
       btn.disabled = true;
       const spinner = document.getElementById('spinner');
+      const modelType = document.getElementById('modelSelect').value;
+      
+      // Determine if using Ollama or ML model
+      const ollamaModels = ['mistral', 'llama3.1'];
+      const isOllama = ollamaModels.includes(modelType);
+      
+      const modelNames = {
+        'logistic_regression': 'Logistic Regression',
+        'random_forest': 'Random Forest',
+        'xgboost': 'XGBoost',
+        'mistral': 'Mistral (Ollama)',
+        'llama3.1': 'Llama 3.1 (Ollama)'
+      };
+      document.getElementById('spinnerText').textContent = `Classifying clauses with ${modelNames[modelType]}...`;
       spinner.style.display = 'flex';
 
+      const threshold = parseFloat(document.getElementById('thresholdValue').textContent);
       const form = new FormData();
       form.append('doc_a', docA);
       form.append('doc_b', docB);
-      form.append('classifier', 'lr');
+      form.append('classifier', isOllama ? 'ollama' : 'lr');
+      form.append('similarity_threshold', threshold);
+      form.append('model_type', modelType);
+      if (isOllama) {
+        form.append('ollama_model', modelType);
+      }
 
       try {
         const res  = await fetch('/compare-text', { method: 'POST', body: form });
@@ -416,17 +490,23 @@
         document.getElementById('results').innerHTML = data.matches.map((m, i) => {
           const label = m.label || 'neutral';
           const proba = m.probabilities
-            ? Object.entries(m.probabilities).map(([l, p]) =>
-                `<span class="badge badge-${l}">${l} ${(p * 100).toFixed(1)}%</span>`
-              ).join('')
+            ? Object.entries(m.probabilities)
+                .sort((a, b) => b[1] - a[1])  // Sort by confidence descending
+                .map(([l, p]) =>
+                  `<span class="badge badge-${l}">${l} ${(p * 100).toFixed(1)}%</span>`
+                ).join('')
             : '';
+          const similarity = m.similarity ? `<span style="font-size:0.7rem; font-weight:600; padding:0.2rem 0.65rem; border-radius:999px; background:var(--surface-2); color:var(--text-muted);">Similarity: ${(m.similarity * 100).toFixed(1)}%</span>` : '';
           return `
             <div class="match-card" data-label="${label}">
               <div class="match-header">
                 <span style="font-size:0.65rem; font-weight:700; text-transform:uppercase; letter-spacing:0.1em;" class="text-faint">Match ${i + 1}</span>
-                <span class="badge badge-${label}">${label}</span>
+                <div style="display:flex; align-items:center; gap:0.5rem;">
+                  ${similarity}
+                  <span class="badge badge-${label}">${label}</span>
+                </div>
               </div>
-              ${proba ? `<div style="padding:0.5rem 1.25rem; display:flex; flex-wrap:wrap; gap:0.4rem;" class="match-divider">${proba}</div>` : ''}
+              ${proba ? `<div style="padding:0.5rem 1.25rem; display:flex; flex-wrap:wrap; gap:0.4rem; align-items:center;" class="match-divider"><span style="font-size:0.65rem; font-weight:700; text-transform:uppercase; letter-spacing:0.1em; margin-right:0.5rem;" class="text-faint">Confidence:</span>${proba}</div>` : ''}
               ${m.reason ? `<p style="padding:0.5rem 1.25rem; font-size:0.75rem; font-style:italic;" class="text-faint match-divider">${escHtml(m.reason)}</p>` : ''}
               <div class="clauses-grid">
                 <div class="clause-pane">

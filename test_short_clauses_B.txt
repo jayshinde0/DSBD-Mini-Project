@@ -1,0 +1,5 @@
+Dog is running
+Cat is sleeping
+Bird is flying
+Fish is swimming
+Horse is galloping

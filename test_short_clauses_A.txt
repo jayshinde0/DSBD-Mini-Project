@@ -1,0 +1,5 @@
+Dog runs fast
+Cat sleeps
+Bird flies
+Fish swims
+Horse gallops
